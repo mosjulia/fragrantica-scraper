@@ -253,35 +253,50 @@ def parse(html: str) -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# CSV row building (grouped, readable)
+# CSV row building (long / tidy format — one row per (perfume, feature))
 # --------------------------------------------------------------------------- #
-CSV_COLUMNS = [
-    "brand",
-    "name",
-    "url",
-    "top_notes",
-    "middle_notes",
-    "base_notes",
-    "accords_with_percent",
-    "status",
-]
+# Each perfume contributes several rows: one per accord and one per note. The
+# header is FIXED, so it never grows as you add perfumes or encounter new
+# accords/notes — you just get more rows. Pivot to a wide matrix on demand
+# (see README) when you actually want to compare perfumes.
+#
+#   kind     : "accord" or "note"
+#   feature  : the accord or note name
+#   layer    : "" for accords; "top"/"middle"/"base" for notes
+#   strength : 0-100 for accords; "" for notes (presence is implied by the row)
+CSV_COLUMNS = ["brand", "name", "url", "status", "kind", "feature", "layer", "strength"]
 
 
-def to_row(url: str, data: dict | None, status: str) -> dict:
-    if not data:
-        return {c: "" for c in CSV_COLUMNS} | {"url": url, "status": status}
-    notes = data["notes"]
-    accords = "; ".join(f"{a['accord']}={a['percent']:.1f}%" for a in data["main_accords"])
-    return {
-        "brand": data["brand"],
-        "name": data["name"],
+def to_rows(url: str, data: dict | None, status: str) -> list[dict]:
+    """Return one tidy row per accord and per note for this perfume."""
+    base = {
+        "brand": data["brand"] if data else "",
+        "name": data["name"] if data else "",
         "url": url,
-        "top_notes": ", ".join(notes.get("top", [])),
-        "middle_notes": ", ".join(notes.get("middle", [])),
-        "base_notes": ", ".join(notes.get("base", [])),
-        "accords_with_percent": accords,
         "status": status,
     }
+    # No data (BLOCKED/empty): still emit a single placeholder row so the
+    # perfume shows up in the output.
+    if not data or (not data["main_accords"] and not data["notes"]):
+        return [base | {"kind": "", "feature": "", "layer": "", "strength": ""}]
+
+    rows = []
+    for a in data["main_accords"]:
+        rows.append(base | {
+            "kind": "accord",
+            "feature": a["accord"],
+            "layer": "",
+            "strength": round(a["percent"], 1),
+        })
+    for layer, names in data["notes"].items():
+        for note in names:
+            rows.append(base | {
+                "kind": "note",
+                "feature": note,
+                "layer": layer,
+                "strength": "",
+            })
+    return rows
 
 
 # --------------------------------------------------------------------------- #
@@ -297,31 +312,36 @@ def main():
 
     print(f"\nScraping {len(links)} perfume(s)...\n", file=sys.stderr)
     rows = []
+    ok_count = 0
     for i, url in enumerate(links, 1):
         print(f"[{i}/{len(links)}] {url}", file=sys.stderr)
         html = fetch_html(scraper, url, cookie, ua)
         if html is None:
-            rows.append(to_row(url, None, "BLOCKED"))
+            rows.extend(to_rows(url, None, "BLOCKED"))
         else:
             data = parse(html)
             ok = bool(data["brand"] or data["notes"] or data["main_accords"])
-            rows.append(to_row(url, data, "OK" if ok else "NO_DATA"))
+            ok_count += ok
+            rows.extend(to_rows(url, data, "OK" if ok else "NO_DATA"))
             tag = data["brand"] or "?"
             print(f"      -> {tag} {data['name']}  "
                   f"({len(data['main_accords'])} accords)", file=sys.stderr)
         if i < len(links):
             time.sleep(DELAY_BETWEEN_REQUESTS)
 
-    # Group rows reasonably: sort by brand, then name.
-    rows.sort(key=lambda r: (r["brand"].lower(), r["name"].lower()))
+    # Group rows reasonably: by brand, then name, then accords before notes.
+    kind_order = {"accord": 0, "note": 1, "": 2}
+    rows.sort(key=lambda r: (r["brand"].lower(), r["name"].lower(),
+                             kind_order.get(r["kind"], 3)))
 
     with open(out_csv, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
+        writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS, restval="")
         writer.writeheader()
         writer.writerows(rows)
 
-    ok = sum(1 for r in rows if r["status"] == "OK")
-    print(f"\nDone. {ok}/{len(rows)} succeeded. Wrote {out_csv}", file=sys.stderr)
+    n_perfumes = len({r["url"] for r in rows})
+    ok = ok_count
+    print(f"\nDone. {ok}/{n_perfumes} succeeded. Wrote {out_csv}", file=sys.stderr)
     if ok < len(rows):
         print("Blocked/empty rows usually mean an expired cf_clearance cookie — "
               "re-copy it and re-run.", file=sys.stderr)
